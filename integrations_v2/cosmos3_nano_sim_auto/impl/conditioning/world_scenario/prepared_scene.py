@@ -419,6 +419,13 @@ def load(root: Path) -> PreparedScene:
         for directory in ("initial_rgb", "controls")
         for name in cameras
     )
+    opening_rgb_frames = manifest.get("opening_rgb_frames", 1)
+    if type(opening_rgb_frames) is not int or opening_rgb_frames not in (1, 5):
+        raise ValueError("Prepared scene must declare one or five opening RGB frames")
+    if opening_rgb_frames == 5:
+        if opening + opening_rgb_frames > count:
+            raise ValueError("Opening RGB extends past the prepared camera tracks")
+        expected_files.update(f"opening_rgb/{name}.mkv" for name in cameras)
     if set(manifest["files_sha256"]) != expected_files:
         raise ValueError("Incomplete prepared scene asset inventory")
     for name, digest in manifest["files_sha256"].items():

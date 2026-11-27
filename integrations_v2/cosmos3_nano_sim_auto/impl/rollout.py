@@ -561,7 +561,7 @@ class ChunkRollout:
 
             lazy_controls: Prefill only the opening map and reserve the rest of
                 the control window for trajectories supplied before each step.
-                Requires bounded history and one conditioning frame.
+                Requires bounded history and at least one conditioning frame.
 
             Everything else: see :func:`run_rollout`, which takes the same set.
 
@@ -630,9 +630,9 @@ class ChunkRollout:
             raise ValueError(
                 f"history_frames must be positive or None, got {history_frames}"
             )
-        if lazy_controls and (history_frames is None or geometry.condition_frames != 1):
+        if lazy_controls and (history_frames is None or not geometry.condition_frames):
             raise ValueError(
-                "lazy_controls requires bounded history and one opening conditioning frame"
+                "lazy_controls requires bounded history and opening conditioning frames"
             )
 
         # Everything an endless run needs is something it cannot have from the
@@ -765,8 +765,13 @@ class ChunkRollout:
         if lazy_controls:
             if not streaming:
                 raise ValueError("lazy_controls requires a streaming control window")
-            self._control_ranges = [(0, 1)]
-            self._control_frames = 1
+            assert window is not None
+            # The RGB prefix may end inside a map chunk. Prefill the entire
+            # chunk so the next control write still starts on a slot boundary.
+            self._control_ranges = [
+                span for span in window if span[0] < geometry.condition_frames
+            ]
+            self._control_frames = self._control_ranges[-1][1]
 
         assert self._control_frames is not None
 

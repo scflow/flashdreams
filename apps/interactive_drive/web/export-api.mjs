@@ -6,10 +6,29 @@ import { resolve, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { BlockList } from 'node:net';
+import { networkInterfaces } from 'node:os';
+import { createLauncher } from './launcher.mjs';
+import { reclaimDevPort } from './dev-port.mjs';
 
 const safeId = /^[a-z0-9][a-z0-9-]{0,90}$/;
 const exists = path => access(path).then(() => true, () => false);
 const loopback = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const localHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+const tailnet = new BlockList();
+tailnet.addSubnet('100.64.0.0', 10);
+tailnet.addSubnet('fd7a:115c:a1e0::', 48, 'ipv6');
+const tailnetAddresses = () => networkInterfaces().tailscale0?.map(({ address }) => address) ?? [];
+
+function isTailnetAddress(address) {
+  return typeof address === 'string' && tailnet.check(address, address.includes(':') ? 'ipv6' : 'ipv4');
+}
+
+function ipHostname(address) {
+  const ip = address?.replace(/^::ffff:/i, '');
+  if (!ip || ip.includes('%')) return '';
+  return ip.includes(':') ? new URL(`http://[${ip}]`).hostname : ip;
+}
 
 export function createExportHandler(options = {}) {
   const repo = options.repo || resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -18,6 +37,7 @@ export function createExportHandler(options = {}) {
   const scene = resolve(process.env.DRIVE_SCENE_PATH || resolve(repo, 'artifacts/jlu-123246900/scene-rgb-campus'));
   const media = resolve(root, 'comparisons');
   const token = randomBytes(32).toString('hex');
+  const launcher = createLauncher(repo, options.launcher);
   const jobs = new Map();
   let active = null;
 
@@ -55,19 +75,63 @@ export function createExportHandler(options = {}) {
 
   const handler = async (req, res, next) => {
     const url = new URL(req.url || '/', 'http://localhost');
-    if (!url.pathname.startsWith('/api/drive-exports') && !url.pathname.startsWith('/api/comparison')) { next(); return; }
+    if (!['/api/launcher/', '/api/drive-exports', '/api/comparison'].some(prefix => url.pathname.startsWith(prefix))) { next(); return; }
     let reserved = false;
     try {
       const host = new URL(`http://${req.headers.host}`).hostname;
-      if (!loopback.has(req.socket.remoteAddress) || !['localhost', '127.0.0.1', '[::1]'].includes(host)) {
-        json(res, 403, { error: '导出仅允许本机访问，请通过 SSH 转发 Web 端口' }); return;
+      const { localAddress, remoteAddress } = req.socket;
+      const fromLoopback = loopback.has(remoteAddress) && localHosts.has(host);
+      const fromTailnet = isTailnetAddress(remoteAddress)
+        && ipHostname(localAddress) === host && (options.tailnetAddresses ?? tailnetAddresses)().some(ip => ipHostname(ip) === host);
+      const fromServe = loopback.has(remoteAddress) && host === options.httpsHost
+        && req.headers['x-forwarded-proto'] === 'https' && req.headers['x-forwarded-host'] === req.headers.host
+        && isTailnetAddress(req.headers['x-forwarded-for']) && !req.headers['tailscale-funnel-request'];
+      if (!fromLoopback && !fromTailnet && !fromServe) {
+        json(res, 403, { error: '请使用本机 localhost、Tailscale IP 或 Tailscale Serve 的 HTTPS 地址打开座舱' }); return;
       }
-      if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) {
+      const expectedOrigin = (fromServe || req.socket.encrypted ? 'https://' : 'http://') + req.headers.host;
+      if (req.headers.origin && req.headers.origin !== expectedOrigin) {
         json(res, 403, { error: '跨站请求已拒绝' }); return;
       }
       const supplied = req.headers.authorization?.replace(/^Bearer /, '') || url.searchParams.get('token') || '';
       if (Buffer.byteLength(supplied) !== Buffer.byteLength(token) || !timingSafeEqual(Buffer.from(supplied), Buffer.from(token))) {
         json(res, 401, { error: '会话凭证失效，请刷新页面' }); return;
+      }
+      if (url.pathname === '/api/launcher/scenes' && req.method === 'GET') {
+        json(res, 200, await launcher.scenes()); return;
+      }
+      const cover = /^\/api\/launcher\/cover\/([a-f0-9]{8})$/.exec(url.pathname);
+      if (cover && req.method === 'GET') {
+        const scene = (await launcher.scenes()).find(item => item.id === cover[1]);
+        if (!scene) { json(res, 404, { error: '无此场景' }); return; }
+        const camera = { front: 'camera_front_wide_120fov', left: 'camera_cross_left_120fov', right: 'camera_cross_right_120fov' };
+        const view = url.searchParams.get('view') ?? 'front';
+        if (!Object.hasOwn(camera, view)) { json(res, 404, { error: '无此预览视角' }); return; }
+        res.setHeader('Cache-Control', 'private, max-age=86400');
+        await serve(req, res, resolve(launcher.pack, 'scenes', scene.clip, 'initial_rgb'), camera[view] + '.png', 'image/png'); return;
+      }
+      if (url.pathname === '/api/launcher/status' && req.method === 'GET') {
+        json(res, 200, await launcher.status()); return;
+      }
+      if (url.pathname === '/api/launcher/offer' && req.method === 'POST') {
+        let body = '';
+        for await (const chunk of req) {
+          body += chunk.toString();
+          if (body.length > 131072) { json(res, 413, { error: 'SDP 过大' }); return; }
+        }
+        try { json(res, 200, await launcher.offer(url.searchParams.get('clip'), JSON.parse(body))); }
+        catch (error) { json(res, 409, { error: error.message }); }
+        return;
+      }
+      if (req.method === 'POST' && ['/api/launcher/start', '/api/launcher/stop'].includes(url.pathname)) {
+        let body = '';
+        for await (const chunk of req) {
+          body += chunk.toString();
+          if (body.length > 1024) { json(res, 413, { error: '请求过大' }); return; }
+        }
+        try { await launcher.command(url.pathname.split('/').pop(), JSON.parse(body || '{}')); }
+        catch (error) { json(res, 409, { error: error.message }); return; }
+        json(res, 202, await launcher.status()); return;
       }
       if (url.pathname === '/api/drive-exports' && req.method === 'GET') {
         const names = await readdir(root).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
@@ -152,25 +216,32 @@ export function createExportHandler(options = {}) {
       if (reserved && active === 'preparing') active = null;
     }
   };
-  return { handler, token };
+  return { handler, token, close: launcher.close };
 }
 
-export default function driveExportPlugin() {
-  const { handler, token } = createExportHandler();
+export default function driveExportPlugin(options) {
+  const { handler, token, close } = createExportHandler(options);
   let build = false;
   const inject = html => html.replace('</head>', `<meta id="drive-export-token" name="drive-export-token" content="${token}"></head>`);
   return {
     name: 'drive-export',
     configResolved(config) { build = config.command === 'build'; },
     transformIndexHtml(html) { return build ? html : inject(html); },
-    configureServer(server) { server.middlewares.use(handler); },
+    async configureServer(server) {
+      if (server.httpServer) {
+        await reclaimDevPort(server.config.root, server.config.server.port);
+        server.httpServer.once('close', close);
+      }
+      server.middlewares.use(handler);
+    },
     configurePreviewServer(server) {
+      server.httpServer.once('close', close);
       server.middlewares.use(handler);
       server.middlewares.use(async (req, res, next) => {
         const page = (req.url || '/').split('?')[0];
-        if (!['/', '/index.html', '/comparison.html'].includes(page)) { next(); return; }
+        if (!['/', '/index.html', '/cockpit.html', '/comparison.html'].includes(page)) { next(); return; }
         try {
-          const html = await readFile(resolve(server.config.root, server.config.build.outDir, page === '/comparison.html' ? 'comparison.html' : 'index.html'), 'utf8');
+          const html = await readFile(resolve(server.config.root, server.config.build.outDir, page === '/' ? 'index.html' : page.slice(1)), 'utf8');
           res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(inject(html));
         } catch (error) { next(error); }
       });

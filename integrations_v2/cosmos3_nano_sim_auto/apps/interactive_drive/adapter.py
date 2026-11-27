@@ -261,7 +261,25 @@ class CosmosInteractiveDriveApplication(InteractiveDriveApplication):
             default=self._settings.frames_per_chunk,
             help="RGB latent frames per generation step: 3 (default) produces 12 video frames; 1 produces 4 for lower control latency. Shorter chunks are experimental and may reduce quality and throughput.",
         )
+        parser.add_argument(
+            "--model-fps",
+            type=int,
+            choices=(10, 30),
+            default=self._settings.model_fps,
+            help="Model conditioning FPS. Defaults to the scene rate.",
+        )
+        parser.add_argument(
+            "--opening-frames",
+            type=int,
+            choices=(1, 5),
+            help="Real photos per camera used to start the drive. Five needs prepared RGB video.",
+        )
+        parser.add_argument(
+            "--ui-fps", type=int, help="WebRTC/UI presentation frame rate."
+        )
         args, shared = parser.parse_known_args(list(commandline_args))
+        if args.ui_fps is not None and args.ui_fps < 1:
+            parser.error("--ui-fps must be positive")
         if args.views is not None:
             shared.extend(("--camera", ",".join(_VIEW_PRESETS[args.views])))
         elif args.camera is not None:
@@ -310,6 +328,10 @@ class CosmosInteractiveDriveApplication(InteractiveDriveApplication):
             denoise_steps=args.denoise_steps,
             auxiliary_scale=args.auxiliary_scale,
             frames_per_chunk=args.chunk_frames,
+            condition_frames=self._settings.condition_frames
+            if args.opening_frames is None
+            else {1: 1, 5: 2}[args.opening_frames],
+            model_fps=args.model_fps,
         )
         if (
             settings.optimized_lidar_renderer
@@ -364,6 +386,8 @@ class CosmosInteractiveDriveApplication(InteractiveDriveApplication):
             self._default_sample = scene
             shared.extend(("--scene", str(scene)))
         super().init(shared)
+        if args.ui_fps is not None:
+            self._desc = replace(self._desc, frames_per_second_for_ui=args.ui_fps)
         if settings.lidar_checkpoint is not None:
             assert self._config is not None
             app = _LidarAppConfig(

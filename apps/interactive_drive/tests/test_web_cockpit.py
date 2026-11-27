@@ -95,13 +95,25 @@ def test_cockpit_rejects_invalid_control_and_camera_fields(browser_window, messa
 
 
 @pytest.mark.asyncio
-async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
+@pytest.mark.parametrize(
+    ("cameras", "live_previews"),
+    [
+        (tuple(CAMERAS[i] for i in (0, 1, 3, 5)), True),
+        (CAMERAS[:6], True),
+        (CAMERAS, False),
+    ],
+    ids=["dongfeng-four-live-views", "six-live-views", "seven-jpeg-previews"],
+)
+async def test_web_cockpit_video_controls_and_native_bev_transport(
+    tmp_path, cameras, live_previews, monkeypatch
+):
     aiohttp = pytest.importorskip("aiohttp")
     rtc = pytest.importorskip("aiortc")
     from flashdreams.runtime_v2.webrtc_client_window import WebRTCClientWindow
 
     scene = tmp_path / "scene.usdz"
     scene.touch()
+    monkeypatch.setenv("FLASHDREAMS_LAUNCH_DIR", str(tmp_path))
     app = InteractiveDriveApplication(
         defaults=InteractiveDriveApplicationDefaults(
             physics=False,
@@ -114,14 +126,15 @@ async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
             "--scene",
             str(scene),
             "--web-ui",
+            *(["--live-camera-previews"] if live_previews else []),
             "--export-dir",
             str(tmp_path / "exports"),
             "--world-model-device",
             "cpu",
             "--camera",
-            ",".join(CAMERAS),
+            ",".join(cameras),
             "--present-camera",
-            CAMERAS[0],
+            cameras[0],
             "--width",
             "32",
             "--height",
@@ -130,10 +143,11 @@ async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
             "0",
         ]
     )
-    desc = app.session_desc()
-    assert (desc.video_width, desc.video_height) == (32, 32)
-    session = app.create_session(desc)
+    session = app.create_session(app.session_desc())
     session.init()
+    desc = session.session_desc
+    expected_height = 32 + (8 * ((len(cameras) + 3) // 4) if live_previews else 0)
+    assert (desc.video_width, desc.video_height) == (32, expected_height)
     model, ui = session.model_loop, session.ui_loop
     assert isinstance(ui, InteractiveDriveWebUILoop)
     assert model.state.config.app.bev.enabled
@@ -143,25 +157,31 @@ async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
     model.state.vehicle = VehicleState(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
     def render(trajectory):
-        pixels = tuple(np.full((32, 32, 3), 30 + i * 20, np.uint8) for i in range(7))
-        return FrameChunk(
-            (
+        frames = []
+        for frame_index, timestamp in enumerate(trajectory.timestamps_us):
+            pixels = tuple(
+                np.full((32, 32, 3), 30 + i * 20 + frame_index * 16, np.uint8)
+                for i in range(len(cameras))
+            )
+            frames.append(
                 PresentedFrame(
-                    timestamp_us=int(trajectory.timestamps_us[-1]),
+                    timestamp_us=int(timestamp),
                     view_rgb_host_uint8=pixels,
                     view_model_rgb_host_uint8=pixels,
                     depth_host_f32=None,
                     # A stand-in for the backend's native WorldScenario render, passed through unchanged.
                     bev_host_uint8=np.full((16, 16, 3), 77, np.uint8),
-                ),
-            ),
+                )
+            )
+        return FrameChunk(
+            tuple(frames),
             trajectory.boundary_state_after_chunk,
             "cpu-test",
         )
 
     model.state.backend = SimpleNamespace(
-        initial_chunk_frames=1,
-        chunk_frames=1,
+        initial_chunk_frames=2 if live_previews else 1,
+        chunk_frames=2 if live_previews else 1,
         render_first_chunk=render,
         render_next_chunk=render,
         finalize=dict,
@@ -194,17 +214,31 @@ async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
 
     async def step(index, events):
         outputs = model.step(index, events)
+        if live_previews:
+            # Distinct camera pixels advance on both frames of the same block.
+            packed = outputs[0].read_output()
+            assert packed.shape == (2, 3, expected_height, 32)
+            for i, rgb in enumerate(range(30, 30 + 20 * len(cameras), 20)):
+                x, y = (i % 4) * 8 + 4, (i // 4) * 8 + 36
+                assert packed[:, 0, y, x].tolist() == [rgb, rgb + 16]
         ui._run_message_batch()
         session._presentation_manager.publish(0, outputs)
         session._presentation_manager.advance(0, now=1.0 + index)
         results = ui.step(index, UserInputEvents([]))
         assert len(results) == 1
         window.write(results[0])
-        await until(
-            lambda: (
-                window.metrics_snapshot()["webrtc_sender_handed_off_count"] >= index + 1
-            )
-        )
+        sent_frames = index * (2 if live_previews else 1) + 1
+
+        def handed_off(count):
+            return window.metrics_snapshot()["webrtc_sender_handed_off_count"] >= count
+
+        await until(lambda: handed_off(sent_frames))
+        if live_previews:
+            advanced, _ = session._presentation_manager.advance(0, now=1.1 + index)
+            assert advanced
+            [second] = ui.step(index, UserInputEvents([]))
+            window.write(second)
+            await until(lambda: handed_off(sent_frames + 1))
         return results[0]
 
     try:
@@ -230,7 +264,8 @@ async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
             0,
             await send_events(
                 {"type": "recording", "action": "start"},
-                {"type": "select_camera", "camera": CAMERAS[2], "view_index": 2},
+                {"type": "select_camera", "camera": cameras[2], "view_index": 2},
+                {"type": "game_wheel", "steering": -1, "brake": 1},
                 {
                     "type": "game_wheel",
                     "action": "state",
@@ -240,8 +275,8 @@ async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
                 },
             ),
         )
-        assert original_config.app.present_camera == CAMERAS[0]
-        assert model.state.config.app.present_camera == CAMERAS[2]
+        assert original_config.app.present_camera == cameras[0]
+        assert model.state.config.app.present_camera == cameras[2]
         assert model.state.vehicle.speed_mps > 0
         assert model.state.vehicle.steer_rad < 0  # D/right rotates clockwise
         assert result.read_output()[0, :, 0, 0].tolist() == [70, 70, 70]
@@ -286,28 +321,52 @@ async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
                 assert 'id="recording-start"' in await response.text()
         track = await asyncio.wait_for(track_future, 5)
         frame = await asyncio.wait_for(track.recv(), 5)
-        assert abs(frame.to_ndarray(format="rgb24").mean() - 70) <= 3
+        decoded = frame.to_ndarray(format="rgb24")
+        assert abs(decoded[:32].mean() - 70) <= 3
         await until(lambda: any(t.get("type") == "telemetry" for t in received))
         telemetry = next(t for t in received if t.get("type") == "telemetry")
         assert telemetry["throttle"] == 1 and telemetry["steer"] == -1
         assert telemetry["speed_kmh"] > 0
         assert telemetry["gear"] == "D"
-        await until(
-            lambda: len([p for p in received if p.get("type") == "camera_preview"]) >= 7
-        )
-        previews = [p for p in received if p.get("type") == "camera_preview"][:7]
-        assert [p["camera"] for p in previews] == list(CAMERAS)
-        for i, preview in enumerate(previews):
-            image = Image.open(
-                BytesIO(base64.b64decode(preview["image"].split(",")[1]))
+        assert telemetry["camera_names"] == list(cameras)
+        assert telemetry["scene_clip"] == scene.name
+        async with aiohttp.ClientSession() as client:
+            async with client.get(window.server.url + "healthz") as response:
+                assert (await response.json())["peer_state"] == "connected"
+        assert (tmp_path / "ready").read_text() == scene.name
+        if live_previews:
+            layout = telemetry["camera_video_layout"]
+            next_frame = await asyncio.wait_for(track.recv(), 5)
+            next_decoded = next_frame.to_ndarray(format="rgb24")
+            assert layout["main"] == [0, 0, 32, 32]
+            assert (layout["width"], layout["height"]) == (frame.width, frame.height)
+            assert list(layout["previews"]) == list(cameras)
+            assert abs(next_decoded[:32].mean() - 86) <= 6
+            for i, (x, y, width, height) in enumerate(layout["previews"].values()):
+                region = np.s_[y : y + height, x : x + width]
+                assert abs(decoded[region].mean() - (30 + i * 20)) <= 6
+                assert abs(next_decoded[region].mean() - (46 + i * 20)) <= 6
+            assert not any(p.get("type") == "camera_preview" for p in received)
+        else:
+            await until(
+                lambda: sum(p.get("type") == "camera_preview" for p in received)
+                >= len(cameras)
             )
-            assert abs(np.asarray(image).mean() - (30 + i * 20)) <= 1
-            assert len(json.dumps(preview)) < 65_536
+            previews = [p for p in received if p.get("type") == "camera_preview"][
+                : len(cameras)
+            ]
+            assert [p["camera"] for p in previews] == list(cameras)
+            for i, preview in enumerate(previews):
+                image = Image.open(
+                    BytesIO(base64.b64decode(preview["image"].split(",")[1]))
+                )
+                assert abs(np.asarray(image).mean() - (30 + i * 20)) <= 1
+                assert len(json.dumps(preview)) < 65_536
         image = Image.open(
             BytesIO(base64.b64decode(telemetry["bev_image"].split(",")[1]))
         )
         assert image.size == (16, 16) and np.asarray(image).mean() == 77
-        assert telemetry["active_view"] == CAMERAS[2]
+        assert telemetry["active_view"] == cameras[2]
         model.state.vehicle.speed_mps = 0
         await step(
             2,
@@ -342,12 +401,12 @@ async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
             assert command.throttle == (0 if gear in ("P", "N") else 1)
             assert command.brake == (1 if gear == "P" else 0)
             assert command.reverse == (gear == "R")
-        # Camera selection changes the main video while previews retain all seven views.
+        # Camera selection changes the main video while previews retain the full rig.
         await step(
-            8, await send_events({"type": "select_camera", "camera": CAMERAS[5]})
+            8, await send_events({"type": "select_camera", "camera": cameras[-1]})
         )
-        assert model.state.config.app.present_camera == CAMERAS[5]
-        assert len(ui.client_data()) == 9
+        assert model.state.config.app.present_camera == cameras[-1]
+        assert len(ui.client_data()) == (2 if live_previews else len(cameras) + 2)
         model.state.config = replace(
             model.state.config, app=replace(model.state.config.app, reverse=False)
         )
@@ -360,6 +419,32 @@ async def test_web_cockpit_video_controls_and_native_bev_transport(tmp_path):
         assert model.state.last_command.throttle == 0
         assert model.state.last_command.brake == 1
         assert result.client_data[0]["gear"] == "D"
+        new_scene = tmp_path / "second-clip"
+        new_scene.mkdir()
+        (new_scene / "scene.json").touch()
+        (tmp_path / "next-scene").write_text(new_scene.name)
+
+        def load_scene(path, camera_names, variant, prompt, raster, **kwargs):
+            assert (
+                path == new_scene and tuple(camera_names) == cameras and prompt is None
+            )
+            return SimpleNamespace(
+                initial_rig_to_world=np.eye(4),
+                initial_yaw_rad=0,
+                initial_speed_mps=0,
+                initial_timestamp_us=0,
+                ground_mesh_vertices=None,
+                ground_mesh_faces=None,
+            )
+
+        model.state.scene_loader = load_scene
+        model.state.backend.reset_scene_conditioning = lambda: None
+        model.state.backend.load_scene = lambda scene: None
+        model.state.backend.set_postprocess_enabled = lambda enabled: None
+        result = await step(10, UserInputEvents([]))
+        assert (tmp_path / "ready").read_text() == new_scene.name
+        assert result.client_data[0]["scene_clip"] == new_scene.name
+        assert model.state.blocks_generated == 1 and model.state.vehicle.speed_mps == 0
     finally:
         server_peer = window.server._peer_connection
         if server_peer is not None:

@@ -23,9 +23,9 @@ that by admitting steps in lockstep. A thread that decides for itself when to
 generate takes that guarantee away. A render backend is called from the step,
 so lockstep is the default rather than something to arrange.
 
-Live RGB prefills only the opening frame's map. The remaining control slots
-stay masked until a step receives its trajectory, so opening steering is not
-replaced by a path extrapolated during scene loading. Explicit control prefetch
+Live RGB prefills map chunks covering the opening photos. With several photos,
+the first prefill waits for the live trajectory so the same map chunk can cover
+the recorded poses and the first steering input. Explicit control prefetch
 still follows its delayed path. Joint RGB/LiDAR consumes only the current chunk:
 an opening frame, then twelve camera frames with four completed LiDAR sweeps.
 """
@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -53,7 +55,10 @@ from interactive_drive.types import (
 from loguru import logger
 
 from cosmos3_nano_sim_auto.apps.interactive_drive.coverage import MapCoverage
-from cosmos3_nano_sim_auto.apps.interactive_drive.poses import SuppliedPoses
+from cosmos3_nano_sim_auto.apps.interactive_drive.poses import (
+    SuppliedPoses,
+    as_recorded,
+)
 from cosmos3_nano_sim_auto.config import (
     DEFAULT_ATTENTION_SCOPE,
     DEFAULT_CHECKPOINT,
@@ -66,6 +71,7 @@ from cosmos3_nano_sim_auto.impl.conditioning.control_provider import (
     RenderedControls,
     pixel_span_for_latents,
 )
+from cosmos3_nano_sim_auto.impl.conditioning.controls import loaded_control_clips
 from cosmos3_nano_sim_auto.impl.conditioning.ludus_controls import open_clip
 from cosmos3_nano_sim_auto.impl.decode import (
     decoded_views,
@@ -76,7 +82,11 @@ from cosmos3_nano_sim_auto.impl.distributed.parallel import (
     gather_views,
     owned_views,
 )
-from cosmos3_nano_sim_auto.impl.packing import DEFAULT_CHUNK_FRAMES, ClipGeometry
+from cosmos3_nano_sim_auto.impl.packing import (
+    DEFAULT_CHUNK_FRAMES,
+    ClipGeometry,
+    ar_chunk_range,
+)
 from cosmos3_nano_sim_auto.impl.transformer.mask import AttentionScope
 from cosmos3_nano_sim_auto.inputs import (
     WAN_SPATIAL_COMPRESSION,
@@ -133,6 +143,7 @@ class MultiViewSettings:
     frames_per_chunk: int = DEFAULT_CHUNK_FRAMES
     history_frames: int = DEFAULT_HISTORY_FRAMES
     condition_frames: int = 1
+    model_fps: int | None = None
     denoise_steps: int | None = DEFAULT_DENOISE_STEPS
     attention_scope: AttentionScope = DEFAULT_ATTENTION_SCOPE
     maskless_attention: bool = True
@@ -214,6 +225,7 @@ class MultiViewRenderBackend(RenderBackend):
         self._bev_renderer: Any = None
         if self._settings.lidar_checkpoint is not None and (
             chunk.fps != 30
+            or self._settings.model_fps not in (None, 30)
             or self._settings.frames_per_chunk != 3
             or self._settings.condition_frames != 1
             or self._settings.attention_scope != "decomposed"
@@ -221,6 +233,10 @@ class MultiViewRenderBackend(RenderBackend):
             raise ValueError(
                 "Live LiDAR requires 30 FPS, three RGB latents per chunk, "
                 "one opening frame and decomposed attention"
+            )
+        if self._settings.condition_frames > 1 and self._settings.prefetch_controls:
+            raise ValueError(
+                "Multiple opening photos require live controls without prefetch"
             )
         mesh = self._settings.parallel
         if (
@@ -257,6 +273,7 @@ class MultiViewRenderBackend(RenderBackend):
         )
         self._network: Any = None
         self._rollout: Any = None
+        self._pending_rollout: Callable[[], Any] | None = None
         self._scene: SceneBundle | None = None
         self._drawn: _DrawnRig | None = None
         self._poses: SuppliedPoses | None = None
@@ -367,6 +384,7 @@ class MultiViewRenderBackend(RenderBackend):
         dropped here :meth:`_start_rollout` assigns again.
         """
         self._rollout = None
+        self._pending_rollout = None
         self._decode = None
         self._bev_renderer = None
         self._drawn = None
@@ -391,6 +409,7 @@ class MultiViewRenderBackend(RenderBackend):
 
     def close(self) -> None:
         self._rollout = None
+        self._pending_rollout = None
         self._bev_renderer = None
         self._decode = None
         self._drawn = None
@@ -409,14 +428,31 @@ class MultiViewRenderBackend(RenderBackend):
         recorded on the stream and read once at the end, so the stages are the
         GPU's own and the measurement does not serialise what it measures.
         """
-        rollout, poses, drawn = self._rollout, self._poses, self._drawn
-        if rollout is None or poses is None or drawn is None:
+        poses, drawn = self._poses, self._drawn
+        if poses is None or drawn is None:
             raise RuntimeError("load_scene() must run before a chunk is rendered.")
+        pending = self._pending_rollout
+        if pending is not None:
+            assert opening and self._scene is not None
+            scene = self._scene
+            prepared = scene.metadata["prepared_scene"]
+            camera = scene.cameras[0]
+            first = scene.metadata["pose_frame"]
+            photos = pixel_frames_for_latents(self._settings.condition_frames)
+            track = prepared.tracks[camera.clipgt_name][first : first + photos]
+            rig = np.asarray(trajectory.rig_poses_world, dtype=np.float32).copy()
+            rig[:photos] = track @ np.linalg.inv(as_recorded(camera.sensor_to_rig_flu))
+            trajectory = replace(trajectory, rig_poses_world=rig)
         poses.supply(np.asarray(trajectory.rig_poses_world, dtype=np.float32))
         if self._lidar is not None:
             self._lidar.supply(np.asarray(trajectory.rig_poses_world, dtype=np.float32))
 
         profiler = EventProfiler(device=self._device)
+        if pending is not None:
+            self._rollout = pending()
+            self._pending_rollout = None
+        rollout = self._rollout
+        assert rollout is not None
         trace, _tokens = rollout.step()
         profiler.record("generate")
         latent = rollout.latent_for(self._decoded_to, trace.end)
@@ -652,9 +688,9 @@ class MultiViewRenderBackend(RenderBackend):
         self._frames_emitted = 0
         spec = self._network.config.spec
         patch = spec.vfm.latent_patch_size
-        geometry = _geometry(
-            scene, settings, latent_patch_size=patch, fps=float(self._chunk.fps)
-        )
+        source_fps = float(self._chunk.fps)
+        model_fps = float(settings.model_fps or source_fps)
+        geometry = _geometry(scene, settings, latent_patch_size=patch, fps=model_fps)
         view_sizes = (
             None
             if geometry.view_grids is None
@@ -745,7 +781,8 @@ class MultiViewRenderBackend(RenderBackend):
         )
         text_ids, view_text_tokens = _prompt(
             scene,
-            fps=float(self._chunk.fps),
+            fps=model_fps,
+            source_fps=source_fps,
             lidar=lidar,
             view_sizes=view_sizes,
         )
@@ -810,7 +847,7 @@ class MultiViewRenderBackend(RenderBackend):
             condition_tokens=conditions,
             text_ids=text_ids,
             view_text_tokens=view_text_tokens,
-            fps=float(self._chunk.fps),
+            fps=model_fps,
             seed=settings.seed,
             history_frames=settings.history_frames,
             t_list=denoise_schedule(spec.vfm.fixed_step_t_list, settings.denoise_steps),
@@ -850,7 +887,8 @@ class MultiViewRenderBackend(RenderBackend):
                 compile_denoise=settings.compile_denoise,
             )
         else:
-            self._rollout = ChunkRollout(
+            build_rollout = partial(
+                ChunkRollout,
                 self._network,
                 **common,
                 # One window bounds both: the app presents every chunk as it lands,
@@ -861,6 +899,10 @@ class MultiViewRenderBackend(RenderBackend):
                 compile_denoise=settings.compile_denoise,
                 lazy_controls=not settings.prefetch_controls,
             )
+            if geometry.condition_frames > 1:
+                self._pending_rollout = build_rollout
+            else:
+                self._rollout = build_rollout()
         self._decoded_to = 0
         self._first_chunk_frames = (
             1 if self._lidar is not None else _opening_span(geometry)
@@ -1180,9 +1222,9 @@ def _opening_span(geometry: ClipGeometry) -> int:
     The conditioning frames are decoded along with it, being latent frames of
     the same run, so the app presents them and this counts them.
     """
-    return pixel_frames_for_latents(
-        geometry.condition_frames + geometry.frames_per_chunk
-    )
+    chunk = ar_chunk_range(geometry, geometry.condition_frames)
+    assert chunk is not None
+    return pixel_frames_for_latents(chunk[1])
 
 
 def _geometry(
@@ -1194,7 +1236,7 @@ def _geometry(
 ) -> ClipGeometry:
     """The rig's token shape, for a run with no end.
 
-    ``fps`` is the app's, the same rate the poses and the rollout are given.
+    ``fps`` is the model's, which can differ from the app's pose and output rate.
     The timestamps this spaces are what the decomposed scope compares against
     its window, so a rate stated here and not there would attend over the
     wrong stretch of time rather than merely mislabel one.
@@ -1236,18 +1278,30 @@ def _geometry(
 def _condition_clips(
     scene: SceneBundle, geometry: ClipGeometry, *, device: str | torch.device
 ) -> list[torch.Tensor]:
-    """The opening frames in the encoder's range, one clip per camera.
-
-    The app holds one frame a camera, and one latent conditioning frame is one
-    pixel frame, so a geometry wanting more than one repeats what there is
-    rather than inventing motion the scene does not state.
-    """
+    """Read the real opening photos in the encoder's range, one clip per camera."""
     wanted = condition_pixel_frames(geometry)
+    if wanted > 1:
+        prepared = scene.metadata.get("prepared_scene")
+        if prepared is None or prepared.manifest.get("opening_rgb_frames", 1) != wanted:
+            raise ValueError(
+                f"This drive needs a prepared scene with {wanted} opening photos per camera"
+            )
+        height, width = scene.initial_rgbs[0].shape[:2]
+        return loaded_control_clips(
+            [
+                prepared.root / "opening_rgb" / f"{camera.clipgt_name}.mkv"
+                for camera in scene.cameras
+            ],
+            pixel_frames=wanted,
+            pixel_height=height,
+            pixel_width=width,
+            device=device,
+        )
     clips = []
     for frame in scene.initial_rgbs:
         pixels = torch.from_numpy(np.ascontiguousarray(frame)).to(device)
         clip = pixels.permute(2, 0, 1).to(torch.float32).div(127.5).sub(1.0)
-        clips.append(clip.unsqueeze(0).repeat(wanted, 1, 1, 1).contiguous())
+        clips.append(clip.unsqueeze(0).contiguous())
     return clips
 
 
@@ -1255,6 +1309,7 @@ def _prompt(
     scene: SceneBundle,
     *,
     fps: float,
+    source_fps: float | None = None,
     lidar: bool = False,
     view_sizes: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[torch.Tensor, tuple[int, ...] | None]:
@@ -1278,6 +1333,28 @@ def _prompt(
     ).for_rig([camera.clipgt_name for camera in scene.cameras])
     if scene.prompt:
         sample = replace(sample, prompt=scene.prompt, view_captions=())
+    if source_fps is not None and fps != source_fps and sample.view_captions:
+        # Retiming preserves the source frame index of a caption change.
+        ratio = Decimal(str(source_fps)) / Decimal(str(fps))
+        sample = replace(
+            sample,
+            view_captions=tuple(
+                {
+                    **caption,
+                    "timeline": {
+                        "-".join(
+                            f"{Decimal(t) * ratio:.3f}"
+                            for t in interval.removesuffix("s").split("-")
+                        )
+                        + "s": text
+                        for interval, text in caption["timeline"].items()
+                    },
+                }
+                if "timeline" in caption
+                else caption
+                for caption in sample.view_captions
+            ),
+        )
     # Only the caption payload states a duration, and a sample carrying
     # captions carries the span they were written against. A drive has no end
     # of its own to state, so that span is the pairing training would have had.

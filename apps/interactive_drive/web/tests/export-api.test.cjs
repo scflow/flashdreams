@@ -35,3 +35,49 @@ test('local export API requires its session token, rejects cross-site requests a
     assert.equal(invalid.status, 400);
   } finally { await new Promise(resolve => server.close(resolve)); await rm(directory, { recursive: true, force: true }); }
 });
+
+test('launcher API accepts direct Tailnet IP access and checks source, destination, origin and token', async () => {
+  const { createExportHandler } = await import('../export-api.mjs');
+  const directory = await mkdtemp(join(tmpdir(), 'drive-tailnet-api-'));
+  const ipv4 = '100.76.80.99';
+  const ipv6 = 'fd7a:115c:a1e0::1234';
+  const { handler, token } = createExportHandler({ launcher: { pack: directory }, tailnetAddresses: () => [ipv4, ipv6] });
+  try {
+    await writeFile(join(directory, 'index.json'), '[{"source":"11111111","clip_id":"scene"}]');
+    async function scenes({ localAddress = ipv4, remoteAddress = '::ffff:100.81.2.3', host = ipv4 + ':5173', origin, authorization = 'Bearer ' + token } = {}) {
+      let status;
+      const req = { url: '/api/launcher/scenes', method: 'GET', headers: { host, origin, authorization }, socket: { remoteAddress, localAddress } };
+      await handler(req, { writeHead(code) { status = code; }, end() {} }, () => assert.fail('launcher handler skipped'));
+      return status;
+    }
+    assert.equal(await scenes({ origin: 'http://' + ipv4 + ':5173' }), 200);
+    assert.equal(await scenes({ localAddress: ipv6, remoteAddress: 'fd7a:115c:a1e0::abcd', host: '[' + ipv6 + ']:5173' }), 200);
+    assert.equal(await scenes({ remoteAddress: '192.168.31.44' }), 403);
+    assert.equal(await scenes({ localAddress: '192.168.31.149' }), 403);
+    assert.equal(await scenes({ host: 'untrusted.example:5173' }), 403);
+    assert.equal(await scenes({ origin: 'http://' + ipv4 + ':8000' }), 403);
+    assert.equal(await scenes({ authorization: '' }), 401);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('HTTPS Serve accepts the configured host through a local proxy and rejects forged or public forwarding', async () => {
+  const { createExportHandler } = await import('../export-api.mjs');
+  const httpsHost = 'drive-test.example.ts.net';
+  const { handler } = createExportHandler({ httpsHost });
+  const host = httpsHost + ':8443';
+  const serveHeaders = { host, 'x-forwarded-host': host, 'x-forwarded-proto': 'https', 'x-forwarded-for': '100.81.2.3' };
+  async function status(headers = {}, remoteAddress = '127.0.0.1') {
+    let code;
+    const req = { url: '/api/launcher/status', method: 'GET', headers: { ...serveHeaders, ...headers }, socket: { remoteAddress, localAddress: '127.0.0.1' } };
+    await handler(req, { writeHead(value) { code = value; }, end() {} }, () => assert.fail('launcher handler skipped'));
+    return code;
+  }
+  assert.equal(await status({ origin: 'https://' + host }), 401); // Passes the network and origin checks, still requires a token.
+  assert.equal(await status({ origin: 'http://' + host }), 403);
+  assert.equal(await status({ 'x-forwarded-proto': 'http' }), 403);
+  assert.equal(await status({ 'x-forwarded-for': '192.168.31.149' }), 403);
+  assert.equal(await status({ 'tailscale-funnel-request': '?1' }), 403);
+  assert.equal(await status({}, '100.81.2.3'), 403);
+});

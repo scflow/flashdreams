@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ from .core import (
     HUD_DESIGN_SIZE,
     VIEW_MODES,
     BackendFactory,
+    CameraVideoLayout,
     DriveInputState,
     DriveTelemetry,
     InteractiveDriveApplicationDefaults,
@@ -173,9 +174,13 @@ class InteractiveDriveWebUILoop(BlitModelOutputToScreenLoop[InteractiveDriveUISt
             "model_latency_ms": t.model_loop_ms,
             "blocks_generated": t.blocks_generated,
             "active_view": t.active_view,
+            "scene_clip": t.scene_path.name,
+            "camera_names": t.camera_names,
             "warning": t.warning,
             "bev_image": t.bev_image,
         }
+        if t.camera_video_layout is not None:
+            telemetry["camera_video_layout"] = asdict(t.camera_video_layout)
         return [
             telemetry,
             *(
@@ -450,6 +455,13 @@ class InteractiveDriveSession(ISession):
         self._backend_factory = backend_factory
         self._config = config
         self._desc = desc
+        self._camera_video_layout = (
+            CameraVideoLayout.for_rig(
+                desc.video_width, desc.video_height, config.app.camera_names
+            )
+            if config.live_camera_previews
+            else None
+        )
         self._scene_loader = scene_loader
         self._title = title
         self._scene_options = scene_options
@@ -458,6 +470,11 @@ class InteractiveDriveSession(ISession):
 
     @property
     def session_desc(self) -> SessionDesc:
+        layout = self._camera_video_layout
+        if layout is not None:
+            return replace(
+                self._desc, video_width=layout.width, video_height=layout.height
+            )
         return self._desc
 
     @property
@@ -480,6 +497,7 @@ class InteractiveDriveSession(ISession):
             parallel_context=self._parallel_context,
             view_mode=self._config.view_mode,
             postprocess_enabled=self._config.app.postprocess.is_enabled(),
+            camera_video_layout=self._camera_video_layout,
         )
         model_loop = self.register_model_loop(self.model_loop_type, state=model_state)
         if self._config.no_ui:

@@ -276,13 +276,51 @@ body {
   border-color: rgba(142, 142, 147, 0.2);
 }
 
-.recording-toolbar { display: flex; align-items: center; gap: 10px; font-size: 12px; }
-.recording-toolbar button, .recording-toolbar a { color: var(--text-primary); background: transparent; border: 1px solid var(--border-color, #334452); border-radius: 6px; padding: 7px 9px; text-decoration: none; cursor: pointer; font: inherit; }
-.recording-toolbar button:disabled { opacity: .4; cursor: default; }
-.recording-toolbar [hidden] { display: none; }
-.recording-toolbar #record-session-status { color: var(--text-muted); max-width: 180px; }
-.recording-toolbar :focus-visible { outline: 2px solid #39c7aa; outline-offset: 3px; }
-@media (max-width: 1100px) { .recording-toolbar #record-session-status { display: none; } }
+.cockpit-actions { display: flex; align-items: center; gap: 6px; }
+.cockpit-actions a { text-decoration: none; }
+.cockpit-actions [hidden] { display: none; }
+.cockpit-actions button:disabled { opacity: .4; cursor: default; }
+.cockpit-actions #end-simulation { color: var(--accent-red); border-color: color-mix(in srgb, var(--accent-red) 45%, var(--panel-border)); }
+#record-session-start .record-icon { color: var(--accent-red); }
+#record-session-status { color: var(--text-secondary); font-size: 11px; max-width: 180px; }
+.toolbar-keys { display: none; }
+.cockpit-actions[data-navigating] .toolbar-keys,
+.pad-keys { display: flex; gap: 4px; }
+.cockpit-actions[data-navigating] :focus,
+.settings-modal :focus,
+.icon-btn:focus-visible,
+.action-btn:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
+.cockpit-actions[data-navigating] :focus { position: relative; background: var(--card-hover); }
+#toolbar-toggle[aria-pressed="true"] { color: var(--accent-blue); border-color: currentColor; }
+.cockpit-actions[data-navigating] [aria-label]:focus::after {
+  content: attr(aria-label);
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: #121a24;
+  color: #fff;
+  font: 11px var(--font-sans);
+  white-space: nowrap;
+}
+.icon-btn kbd, .action-btn kbd, .toolbar-keys kbd, .pad-keys kbd {
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 1px 3px;
+  font: 10px/1.15 var(--font-mono);
+  color: inherit;
+  opacity: .75;
+}
+.icon-btn:has(kbd), .action-btn:has(kbd) { width: auto; min-width: 32px; padding: 0 6px; gap: 4px; }
+.icon-btn > svg { width: 16px; height: 16px; flex-shrink: 0; }
+.end-dialog { position: fixed; inset: 0; margin: auto; width: min(300px, calc(100% - 32px)); box-sizing: border-box; padding: 24px; border: 1px solid var(--panel-border); border-radius: 16px; background: var(--panel-solid); color: var(--text-primary); }
+.end-dialog::backdrop { background: #0009; }
+.end-dialog h2 { margin: 0 0 20px; font-size: 20px; }
+.end-dialog form { display: flex; justify-content: flex-end; gap: 10px; }
+.end-dialog .icon-btn { height: 36px; min-width: 56px; }
+.end-dialog #end-confirm { background: #b92625; color: #fff; }
 
 .header-right {
   font-size: 14px;
@@ -382,7 +420,7 @@ body {
   transition: transform 160ms var(--ease-out), border-color 160ms var(--ease-out);
 }
 
-.camera-thumb img {
+.camera-thumb :is(img, canvas) {
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -447,10 +485,18 @@ body {
   justify-content: center;
 }
 
-#video {
+#video, #video-main {
   width: 100%;
   height: 100%;
   object-fit: contain;
+}
+
+#video.packed-source {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* Floating View Badge in Video */
@@ -731,13 +777,6 @@ body {
   background: linear-gradient(90deg, #30d158, #00e5ff);
   border-radius: 0 3px 3px 0;
 }
-.cockpit-power-labels {
-  display: flex;
-  justify-content: space-between;
-  font-size: 10px;
-  color: var(--text-muted);
-  font-weight: 600;
-}
 
 /* Steering Wheel & Pedals */
 .dynamics-grid {
@@ -833,20 +872,6 @@ body {
   font-size: 12px;
   text-align: center;
   padding: 16px;
-}
-
-.minimap-header-tag {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  font-size: 11px;
-  font-weight: 600;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.65);
-  backdrop-filter: blur(8px);
-  padding: 2px 8px;
-  border-radius: 4px;
-  z-index: 2;
 }
 
 /* === SETTINGS MODAL / PANEL === */
@@ -970,6 +995,7 @@ body {
   padding: 12px;
   border-radius: 10px;
   background: var(--card-bg);
+  color: var(--text-primary);
   border: 1.5px solid var(--panel-border);
   cursor: pointer;
   display: flex;
@@ -980,7 +1006,6 @@ body {
 .template-card:hover { border-color: var(--accent-blue); transform: translateY(-1px); }
 .template-card.active { border-color: var(--accent-blue); background: rgba(0, 122, 255, 0.1); }
 .template-name { font-size: 13px; font-weight: 600; }
-.template-desc { font-size: 11px; color: var(--text-muted); }
 
 .add-template-btn {
   border: 1.5px dashed var(--panel-border);

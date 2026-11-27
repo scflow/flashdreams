@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import base64
 import math
+import os
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -221,6 +222,48 @@ class InteractiveDriveConfig:
     view_mode: ViewMode
     no_ui: bool = False
     web_ui: bool = False
+    live_camera_previews: bool = False
+
+
+VideoRect = tuple[int, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class CameraVideoLayout:
+    """Main view and small camera tiles in one WebRTC video frame."""
+
+    width: int
+    height: int
+    main: VideoRect
+    previews: dict[str, VideoRect]
+
+    @classmethod
+    def for_rig(
+        cls, width: int, height: int, cameras: tuple[str, ...]
+    ) -> CameraVideoLayout:
+        width += width % 2
+        height += height % 2
+        main = (0, 0, width, height)
+        if len(cameras) == 1:
+            return cls(width, height, main, {cameras[0]: main})
+        columns = min(len(cameras), 4, width // 2)
+        tile_width = min(192, (width // columns) & ~1)
+        tile_height = max(2, min(108, round(tile_width * height / width) & ~1))
+        previews = {
+            camera: (
+                index % columns * tile_width,
+                height + index // columns * tile_height,
+                tile_width,
+                tile_height,
+            )
+            for index, camera in enumerate(cameras)
+        }
+        return cls(
+            width,
+            height + math.ceil(len(cameras) / columns) * tile_height,
+            main,
+            previews,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +287,8 @@ class DriveTelemetry:
     active_view: str = "all"
     gear: str = "D"
     camera_previews: tuple[tuple[str, str], ...] = ()
+    camera_names: tuple[str, ...] = ()
+    camera_video_layout: CameraVideoLayout | None = None
 
 
 @dataclass(slots=True)
@@ -369,6 +414,7 @@ class InteractiveDriveModelState:
     physics_world: GamePhysicsWorld | None = None
     recording_requested: bool = False
     recording: DriveRecording | None = None
+    camera_video_layout: CameraVideoLayout | None = None
 
     def publish_recording(self, status: dict[str, Any]) -> None:
         """Send recording progress independently of generated-video telemetry."""
@@ -460,6 +506,11 @@ class InteractiveDriveModelState:
         if queued is None:
             return
         if queued.scene_path is not None:
+            if queued.scene_path != self.config.app.scene_path:
+                self.drive_input = DriveInputState()
+                self.keyboard_track.reset()
+                self.input_times_s = ()
+                self.recording_requested = False
             self.config = replace(
                 self.config,
                 app=replace(
@@ -523,11 +574,12 @@ class InteractiveDriveModelState:
             frame = chunk.frames[-1]
             if frame.bev_host_uint8 is not None:
                 bev_image = _jpeg_data_url(frame.bev_host_uint8, (512, 512))
-            views = frame.view_model_rgb_host_uint8 or frame.view_rgb_host_uint8
-            previews = tuple(
-                (name, _jpeg_data_url(pixels, (256, 160)))
-                for name, pixels in zip(self.config.app.camera_names, views)
-            )
+            if self.camera_video_layout is None:
+                views = frame.view_model_rgb_host_uint8 or frame.view_rgb_host_uint8
+                previews = tuple(
+                    (name, _jpeg_data_url(pixels, (256, 160)))
+                    for name, pixels in zip(self.config.app.camera_names, views)
+                )
         telemetry = DriveTelemetry(
             speed_mps=self.vehicle.speed_mps,
             reverse=self.last_command.reverse or self.vehicle.speed_mps < -0.01,
@@ -545,6 +597,8 @@ class InteractiveDriveModelState:
             active_view=self.config.app.present_camera or "all",
             gear=self.last_command.gear or ("R" if self.last_command.reverse else "D"),
             camera_previews=previews,
+            camera_names=self.config.app.camera_names if self.config.web_ui else (),
+            camera_video_layout=self.camera_video_layout,
         )
         invoke_async(
             self.ui_loop,
@@ -571,10 +625,31 @@ def _jpeg_data_url(pixels: Any, size: tuple[int, int]) -> str:
 class InteractiveDriveModelLoop(IModelLoop[InteractiveDriveModelState]):
     """Own scene state, simulation, model cache, and backend execution."""
 
+    def _launcher_directory(self) -> Path | None:
+        directory = os.environ.get("FLASHDREAMS_LAUNCH_DIR")
+        mesh = self.state.parallel_context
+        return Path(directory) if directory and (mesh is None or mesh.is_main) else None
+
     def step(self, step_index: int, events: UserInputEvents) -> list[StepResult]:
         step_started_at = time.perf_counter()
         state = self.state
         self._apply_events(events)
+        directory = self._launcher_directory()
+        if directory is not None:
+            request = directory / "next-scene"
+            try:
+                clip = request.read_text().strip()
+            except FileNotFoundError:
+                pass
+            else:
+                request.unlink()
+                scene = state.config.app.scene_path.parent / clip
+                if (
+                    clip not in ("", ".", "..")
+                    and clip == scene.name
+                    and (scene / "scene.json").is_file()
+                ):
+                    state.select_scene(scene, state.config.app.variant)
         state.agree_on_queued()
         if state.scene is None or state.reset_pending:
             self._initialize_rollout()
@@ -678,20 +753,46 @@ class InteractiveDriveModelLoop(IModelLoop[InteractiveDriveModelState]):
             )
         model_loop_ms = (time.perf_counter() - step_started_at) * 1000.0
         state._publish_drive_telemetry(chunk, model_loop_ms)
+        if directory is not None and state.blocks_generated == 1 and results:
+            ready = directory / "ready.tmp"
+            ready.write_text(state.config.app.scene_path.name)
+            ready.replace(directory / "ready")
         return results
 
     def _frame_chunk_tensors(self, chunk: FrameChunk) -> list[Tensor]:
         """Return synchronized presentation channels for an emitted chunk."""
         state = self.state
-        return [
-            _frame_chunk_tensor(
+        app = state.config.app
+        device = _output_cuda_device(app)
+        layout = state.camera_video_layout
+        width, height = (
+            layout.main[2:]
+            if layout
+            else (state.desc.video_width, state.desc.video_height)
+        )
+        main = _frame_chunk_tensor(
+            chunk,
+            state.view_mode,
+            layout=app.presentation,
+            output_size=(height, width),
+            output_device=device,
+        )
+        if layout is None or layout.height == height or not chunk.frames:
+            return [main]
+        video = main.new_zeros(
+            (len(chunk.frames), main.shape[1], layout.height, layout.width)
+        )
+        video[:, :, :height, :] = main
+        for index, camera in enumerate(app.camera_names):
+            x, y, tile_width, tile_height = layout.previews[camera]
+            video[:, :, y : y + tile_height, x : x + tile_width] = _frame_chunk_tensor(
                 chunk,
-                state.view_mode,
-                layout=state.config.app.presentation,
-                output_size=(state.desc.video_height, state.desc.video_width),
-                output_device=_output_cuda_device(state.config.app),
+                "rgb",
+                layout=PresentationLayout(1, 1, index),
+                output_size=(tile_height, tile_width),
+                output_device=device,
             )
-        ]
+        return [video]
 
     @staticmethod
     def _bev_chunk_tensor(chunk: FrameChunk) -> Tensor | None:
@@ -1051,6 +1152,11 @@ class _InteractiveDriveApplicationBase(IApplication):
             help="Stream video, telemetry, and native BEV to the separate web cockpit.",
         )
         parser.add_argument(
+            "--live-camera-previews",
+            action="store_true",
+            help="Include synchronized camera tiles in the video for the separate web cockpit.",
+        )
+        parser.add_argument(
             "--no-ui",
             action="store_true",
             help="Disable the application UI and present model output directly.",
@@ -1091,6 +1197,8 @@ class _InteractiveDriveApplicationBase(IApplication):
             type=Path,
         )
         args = parser.parse_args(list(commandline_args))
+        if args.live_camera_previews and not args.web_ui:
+            parser.error("--live-camera-previews requires --web-ui")
         scene = args.scene
         if scene is None:
             scene = download_default_scene()
@@ -1154,6 +1262,7 @@ class _InteractiveDriveApplicationBase(IApplication):
             # means what it says.
             no_ui=args.no_ui or args.web_ui or (mesh is not None and not mesh.is_main),
             web_ui=args.web_ui and (mesh is None or mesh.is_main),
+            live_camera_previews=args.live_camera_previews,
         )
         output_spec = postprocess.output_spec(
             VideoSpec(

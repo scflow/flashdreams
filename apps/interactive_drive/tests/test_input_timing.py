@@ -317,6 +317,25 @@ def test_focus_loss_releases_throttle_after_a_long_batch(
     assert loop.state.vehicle.speed_mps == pytest.approx(max(0, speed - 0.28))
 
 
+def test_wheel_uses_only_latest_received_state_for_the_chunk(tmp_path, monkeypatch):
+    loop = _loop(tmp_path, monkeypatch)
+    left = GameWheelUserInputEvent(timestamp=np.uint64(10), steering=-1, throttle=1)
+    right = GameWheelUserInputEvent(timestamp=np.uint64(20), steering=1, throttle=1)
+    released = GameWheelUserInputEvent(timestamp=np.uint64(30))
+
+    # Event batches can be unordered. The latest receipt releases both controls.
+    loop.step(0, UserInputEvents([released, left, right]))
+    loop.step(1, UserInputEvents([]))
+    assert loop.state.vehicle.x_m == loop.state.vehicle.speed_mps == 0
+    assert loop.state.vehicle.yaw_rad == loop.state.vehicle.steer_rad == 0
+
+    held = GameWheelUserInputEvent(timestamp=np.uint64(40), steering=1, throttle=1)
+    loop._apply_events(UserInputEvents([held]))
+    (command,), offsets = loop._commands(12)
+    assert offsets == (0.0,)
+    assert (command.steer, command.throttle, command.brake) == (-1, 1, 0)
+
+
 def test_controller_override_consumes_batched_keyboard_taps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

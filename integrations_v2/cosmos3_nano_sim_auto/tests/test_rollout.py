@@ -96,8 +96,9 @@ def build(seed: int = 0) -> CosmosMoTNetwork:
 
 @pytest.mark.parametrize("chunk_frames", [1, 3])
 @pytest.mark.parametrize("maskless", [False, True])
+@pytest.mark.parametrize("condition_frames", [1, 2])
 def test_live_controls_use_current_steering_from_the_first_chunk(
-    chunk_frames, maskless
+    chunk_frames, maskless, condition_frames
 ):
     from cosmos3_nano_sim_auto.apps.interactive_drive.poses import SuppliedPoses
     from cosmos3_nano_sim_auto.impl.conditioning.control_provider import (
@@ -110,7 +111,7 @@ def test_live_controls_use_current_steering_from_the_first_chunk(
         patch_h=1,
         patch_w=1,
         frames_per_chunk=chunk_frames,
-        condition_frames=1,
+        condition_frames=condition_frames,
     )
     poses = SuppliedPoses(
         np.eye(4), opening_rig_to_world=np.eye(4), speed_mps=0, seconds_per_frame=1 / 30
@@ -124,11 +125,16 @@ def test_live_controls_use_current_steering_from_the_first_chunk(
             drawn.append(poses.poses(*pixel_span_for_latents(start, end)))
             return torch.zeros((end - start, PATCH_DIM))
 
+    opening_end = 1 if condition_frames == 1 else 1 + chunk_frames
+    opening_trajectory = np.repeat(np.eye(4)[None], 1 + (opening_end - 1) * 4, axis=0)
+    opening_trajectory[:, 0, 3] = np.arange(len(opening_trajectory))
+    opening_trajectory[:, 1, 3] = 1
+    poses.supply(opening_trajectory)
     rollout = ChunkRollout(
         build(),
         geometry=geometry,
         control_tokens=Controls(),
-        condition_tokens=torch.zeros(1, PATCH_DIM),
+        condition_tokens=torch.zeros(condition_frames, PATCH_DIM),
         text_ids=torch.tensor([1, 2, 3]),
         history_frames=3,
         token_frames=1 + chunk_frames,
@@ -137,24 +143,34 @@ def test_live_controls_use_current_steering_from_the_first_chunk(
         attention_scope="decomposed",
         maskless_attention=maskless,
     )
-    assert requested == [(0, 1)]
-    assert poses.next_frame == 1
+    assert requested == (
+        [(0, 1)] if condition_frames == 1 else [(0, 1), (1, opening_end)]
+    )
+    assert poses.next_frame == len(opening_trajectory)
+    np.testing.assert_allclose(
+        np.concatenate(drawn)[:, :2, 3], opening_trajectory[:, :2, 3]
+    )
     assert (rollout._memory().stream.token_role_id == ROLE_PADDING).any()
     pointers = [key.data_ptr() for key in rollout._cache._k]
-    given = 0
+    generates_from_opening_map = condition_frames < opening_end
     for index in range(6):
-        count = 4 * chunk_frames + int(index == 0)
+        count = 4 * chunk_frames
+        first = poses.supplied
         trajectory = np.repeat(np.eye(4)[None], count, axis=0)
-        trajectory[:, 0, 3] = np.arange(given, given + count)
-        trajectory[:, 1, 3] = 1 if index % 2 == 0 else -1
-        poses.supply(trajectory)
+        trajectory[:, 0, 3] = np.arange(first, first + count)
+        trajectory[:, 1, 3] = -1 if index % 2 == 0 else 1
+        before = len(requested)
+        if index or not generates_from_opening_map:
+            poses.supply(trajectory)
         trace, _tokens = rollout.step()
+        if not index and generates_from_opening_map:
+            assert len(requested) == before
+            assert trace.start == condition_frames and trace.end == opening_end
+            continue
         assert requested[-1] == (trace.start, trace.end)
-        expected = trajectory[1:] if index == 0 else trajectory
-        np.testing.assert_allclose(drawn[-1][:, :2, 3], expected[:, :2, 3])
-        assert poses.next_frame == poses.supplied == given + count
+        np.testing.assert_allclose(drawn[-1][:, :2, 3], trajectory[:, :2, 3])
+        assert poses.next_frame == poses.supplied == first + count
         assert [key.data_ptr() for key in rollout._cache._k] == pointers
-        given += count
 
 
 @pytest.mark.parametrize("maskless", [False, True])

@@ -1067,6 +1067,11 @@ class WebRTCServer:
             {
                 "open": self._session_desc is not None,
                 "client_connected": self._client_connected,
+                "peer_state": (
+                    self._peer_connection.connectionState
+                    if self._peer_connection is not None
+                    else None
+                ),
                 "hide_cursor": self._hide_cursor,
                 "lock_cursor_to_window": self._lock_cursor_to_window,
             }

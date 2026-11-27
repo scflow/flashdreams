@@ -116,6 +116,9 @@ def test_the_first_chunk_is_the_opening_frame_and_one_chunk() -> None:
     """
     assert _opening_span(_geometry()) == 17
     assert _opening_span(_geometry(frames_per_chunk=8)) == 33
+    assert (
+        _opening_span(replace(_geometry(frames_per_chunk=3), condition_frames=2)) == 13
+    )
 
 
 def _scene(views: int = 1) -> Any:
@@ -599,7 +602,10 @@ def _drive_scene(tmp_path: Path, rig: Sequence[str], *, prompt: str = "") -> Any
                             "camera_key": camera,
                             "control_path": f"{camera}.mp4",
                             "image_path": f"{camera}.rgb.mp4",
-                            "caption": {"summary": f"{camera} sees a road"},
+                            "caption": {
+                                "summary": f"{camera} sees a road",
+                                "timeline": {"0.000-1.200s": "A vehicle approaches"},
+                            },
                         }
                         for camera in RIG_CAMERAS[:4]
                     ]
@@ -615,8 +621,15 @@ def _drive_scene(tmp_path: Path, rig: Sequence[str], *, prompt: str = "") -> Any
 
 
 @pytest.mark.parametrize("lidar", [False, True])
+@pytest.mark.parametrize(
+    "source_fps,interval", [(30.0, "0.000-1.200s"), (10.0, "0.000-0.400s")]
+)
 def test_a_drive_conditions_on_the_samples_own_caption_for_each_camera(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lidar: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lidar: bool,
+    source_fps: float,
+    interval: str,
 ) -> None:
     """A recorded-scene record keeps its words in the views and carries no single prompt.
 
@@ -627,10 +640,16 @@ def test_a_drive_conditions_on_the_samples_own_caption_for_each_camera(
     seen = _tokenizer_recording(monkeypatch, lidar=lidar)
     scene = _drive_scene(tmp_path, RIG_CAMERAS[:4])
 
-    text_ids, view_text_tokens = backend_module._prompt(scene, fps=30.0, lidar=lidar)
+    text_ids, view_text_tokens = backend_module._prompt(
+        scene, fps=30.0, source_fps=source_fps, lidar=lidar
+    )
 
     assert len(seen) == 4
     assert all("sees a road" in caption for caption in seen)
+    assert all(
+        json.loads(caption)["timeline"] == {interval: "A vehicle approaches"}
+        for caption in seen
+    )
     assert view_text_tokens == (3, 4, 5, 6)
     assert sum(view_text_tokens) == text_ids.shape[0]
 

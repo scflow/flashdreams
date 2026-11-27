@@ -193,6 +193,33 @@ def test_short_launch_matches_explicit_launch_defaults(tmp_path):
     assert short.session_desc().presentation_mode == PresentationMode.CONTINUOUS
 
 
+@pytest.mark.parametrize("model_fps", [10, 30])
+def test_model_rate_and_opening_photos_are_independent_of_the_cockpit_clock(
+    tmp_path, model_fps
+):
+    app = create_app()
+    app.init(
+        [
+            "--scene",
+            str(tmp_path),
+            "--web-ui",
+            "--fps",
+            "10",
+            "--ui-fps",
+            "10",
+            "--model-fps",
+            str(model_fps),
+            "--opening-frames",
+            "5",
+        ]
+    )
+    assert app._config.app.chunk.fps == 10
+    assert app.session_desc().frames_per_second_for_step == 10
+    assert app.session_desc().frames_per_second_for_ui == 10
+    assert app._backend._settings.model_fps == model_fps
+    assert app._backend._settings.condition_frames == 2
+
+
 @pytest.mark.parametrize(
     "selection", ["--views=4", f"--camera={CAMERAS[0]},{CAMERAS[3]}"]
 )

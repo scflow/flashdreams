@@ -6,6 +6,15 @@
 /** Messages exchanged with the FlashDreams WebRTC data channel. */
 export type Gear = 'P' | 'R' | 'N' | 'D';
 
+export type VideoRect = [x: number, y: number, width: number, height: number];
+
+export interface CameraVideoLayout {
+  width: number;
+  height: number;
+  main: VideoRect;
+  previews: Record<string, VideoRect>;
+}
+
 export interface SimulationTelemetry {
   type: 'telemetry';
   speed_mps: number;
@@ -17,6 +26,9 @@ export interface SimulationTelemetry {
   model_latency_ms: number;
   blocks_generated: number;
   active_view: string;
+  scene_clip?: string;
+  camera_names?: string[];
+  camera_video_layout?: CameraVideoLayout;
   warning: string | null;
   bev_image: string | null;
 }
